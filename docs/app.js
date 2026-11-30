@@ -22,18 +22,26 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&a
 const stamp = seconds => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 const timeLabel = seconds => seconds < 60 ? `${seconds} 秒` :
   `${Math.floor(seconds / 60)} 分钟${seconds % 60 ? ` ${seconds % 60} 秒` : ''}`;
-const sourceLink = (url, label = '查看抖音原片') => url
+const sourceLink = (url, label = '查看抖音原片') => /^https?:\/\//i.test(url || '')
   ? `<a class="button subtle" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${icon('link')}${label}</a>` : '';
 const sampleImage = new URL('./potato-shrimp.jpg', import.meta.url).href;
 const libraryUrl = document.querySelector('meta[name="recipe-library"]')?.content || '/api/library';
 const cloudUrl = document.querySelector('meta[name="recipe-cloud"]')?.content;
-let cloudToken = '';
+const accountApiUrl = 'https://1521210941-74i3mlgmba.ap-beijing.tencentscf.com';
+const accountStorageKey = 'daily-macros-session';
+let cloudAccount = '';
+let cloudCredential;
+let cloudExchange;
 let cloudJobId = '';
 let cloudTimer;
 try {
-  cloudToken = sessionStorage.getItem('zaotai-cloud-token') || '';
+  sessionStorage.removeItem('zaotai-cloud-token');
   cloudJobId = localStorage.getItem('zaotai-cloud-job') || '';
 } catch {}
+try { cloudAccount = localStorage.getItem(accountStorageKey) || ''; } catch {}
+if (!cloudAccount) {
+  try { cloudAccount = sessionStorage.getItem(accountStorageKey) || ''; } catch {}
+}
 const statuses = {
   queued: ['已收藏', 'wait'], processing: ['正在整理', 'wait'],
   'needs-video': ['整理未完成', 'attention'], review: ['等待重新整理', 'wait'], saved: ['已存菜谱', '']
@@ -59,7 +67,7 @@ function notify(message) {
 async function api(path, options = {}) {
   const response = await fetch(path, options);
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || '操作失败，请重试。');
+  if (!response.ok) throw Object.assign(new Error(data.error || '操作失败，请重试。'), { status: response.status });
   return data;
 }
 
@@ -82,20 +90,120 @@ function nav(active) {
 
 function cloudForm() {
   main.innerHTML = `<header class="page-header"><h1>添加菜谱</h1><p>粘贴抖音链接，或从相册选择视频。</p></header>
-    <form id="cloud-form" class="box fields">
-      <label class="field">上传口令<input name="token" type="password" autocomplete="current-password" required value="${esc(cloudToken)}"></label>
+    <p id="cloud-auth-status" role="status"></p>
+    <form id="cloud-login" class="box fields" hidden>
+      <h2>一日三量登录</h2>
+      <label class="field">一日三量口令<input name="passphrase" type="password" autocomplete="current-password" maxlength="128" required></label>
+      <button type="submit" class="button primary">登录</button>
+    </form>
+    <div id="cloud-account" class="form-actions" hidden>
+      <span>已登录一日三量</span>
+      <button id="cloud-logout" type="button" class="button subtle">退出登录</button>
+    </div>
+    <button id="cloud-auth-retry" type="button" class="button subtle" hidden>重试登录验证</button>
+    <form id="cloud-form" class="box fields" hidden>
       <label class="field">抖音分享链接<textarea name="share" maxlength="12000" placeholder="在抖音点分享，再复制链接"></textarea></label>
       <label class="field">视频文件<input name="video" type="file" accept="video/*"></label>
       <button type="submit" class="button primary">提交并整理</button>
       <p id="cloud-status" role="status" aria-live="polite"></p>
       <a id="cloud-result" class="button subtle" hidden>打开新菜谱</a>
     </form>`;
-  if (cloudJobId && cloudToken) void pollCloud();
+  void refreshCloudAccess();
+}
+
+function setCloudAccount(account) {
+  if (cloudAccount === account) return;
+  cloudAccount = account;
+  cloudCredential = null;
+  cloudExchange = null;
+  clearTimeout(cloudTimer);
+}
+
+function clearCloudAccount() {
+  try {
+    if (localStorage.getItem(accountStorageKey) === cloudAccount) localStorage.removeItem(accountStorageKey);
+  } catch {}
+  try { sessionStorage.removeItem(accountStorageKey); } catch {}
+  setCloudAccount('');
+}
+
+async function cloudSignIn(form, data) {
+  const accountBeforeLogin = cloudAccount;
+  const status = main.querySelector('#cloud-auth-status');
+  status.textContent = '正在登录…';
+  try {
+    const { session } = await api(new URL('/auth/login', accountApiUrl),
+      json('POST', { passphrase: data.get('passphrase') }));
+    if (typeof session !== 'string' || !session) throw new Error('登录服务响应异常，请稍后重试。');
+    if (cloudAccount !== accountBeforeLogin) return;
+    try { localStorage.setItem(accountStorageKey, session); } catch {
+      try { sessionStorage.setItem(accountStorageKey, session); } catch {}
+    }
+    setCloudAccount(session);
+    form.reset();
+    await refreshCloudAccess();
+  } catch (error) { status.textContent = error.message; }
+}
+
+async function recipeCredential() {
+  const account = cloudAccount;
+  if (!account) throw new Error('请用一日三量登录。');
+  if (cloudCredential?.expiresAt > Date.now() + 20000) return cloudCredential.session;
+  if (cloudExchange) return cloudExchange;
+  const exchange = api(new URL('/auth/zaotai', accountApiUrl), {
+    headers: { Authorization: 'Bearer ' + account }
+  }).then(credential => {
+    if (account !== cloudAccount) throw new Error('登录状态已变化，请重试。');
+    if (typeof credential.session !== 'string' || !credential.session || !Number.isFinite(credential.expiresAt)) {
+      throw new Error('登录服务响应异常，请稍后重试。');
+    }
+    cloudCredential = credential;
+    return credential.session;
+  }).catch(error => {
+    if (error.status === 401 && account === cloudAccount) {
+      clearCloudAccount();
+      if (main.querySelector('#cloud-form')) showCloudAccess('一日三量登录已过期，请重新登录。');
+    }
+    throw error;
+  }).finally(() => { if (cloudExchange === exchange) cloudExchange = null; });
+  cloudExchange = exchange;
+  return exchange;
+}
+
+function showCloudAccess(message = '', signedIn = false, canRetry = false) {
+  main.querySelector('#cloud-auth-status').textContent = message;
+  main.querySelector('#cloud-login').hidden = Boolean(cloudAccount);
+  main.querySelector('#cloud-account').hidden = !signedIn;
+  main.querySelector('#cloud-form').hidden = !signedIn;
+  main.querySelector('#cloud-auth-retry').hidden = !canRetry;
+}
+
+async function refreshCloudAccess() {
+  const form = main.querySelector('#cloud-form');
+  if (!form) return;
+  const account = cloudAccount;
+  if (!account) {
+    showCloudAccess();
+    return;
+  }
+  showCloudAccess('正在验证登录…');
+  try {
+    await recipeCredential();
+    if (!form.isConnected || account !== cloudAccount) return;
+    showCloudAccess('', true);
+    if (cloudJobId) void pollCloud();
+  } catch (error) {
+    if (form.isConnected && account === cloudAccount) showCloudAccess(error.message, false, true);
+  }
 }
 
 async function cloudApi(path, options = {}) {
-  return api(new URL(path, cloudUrl), { ...options,
-    headers: { ...options.headers, Authorization: 'Bearer ' + cloudToken } });
+  const account = cloudAccount;
+  const session = await recipeCredential();
+  const data = await api(new URL(path, cloudUrl), { ...options,
+    headers: { ...options.headers, Authorization: 'Bearer ' + session } });
+  if (account !== cloudAccount) throw new Error('登录状态已变化。');
+  return data;
 }
 
 async function submitCloud(formData) {
@@ -103,7 +211,7 @@ async function submitCloud(formData) {
   const share = formData.get('share').trim();
   if (video.size > 100 * 1024 * 1024) throw new Error('请选择 100 MB 以内的视频。');
   if (!video.size && !share) throw new Error('请填写链接或选择视频。');
-  cloudToken = formData.get('token').trim();
+  const account = cloudAccount;
   const output = main.querySelector('#cloud-status');
   output.textContent = video.size ? '正在准备上传…' : '正在提交链接…';
   const job = await cloudApi('/v1/jobs', json('POST', { share, size: video.size }));
@@ -115,14 +223,16 @@ async function submitCloud(formData) {
     const reply = await fetch(job.upload.url, { method: 'POST', body: upload });
     if (!reply.ok) throw new Error('视频上传失败，请重试。');
   }
+  if (account !== cloudAccount) throw new Error('登录状态已变化，请重新提交。');
   await cloudApi(`/v1/jobs/${job.id}/submit`, { method: 'POST' });
   cloudJobId = job.id;
   try {
-    sessionStorage.setItem('zaotai-cloud-token', cloudToken);
     localStorage.setItem('zaotai-cloud-job', cloudJobId);
   } catch {}
-  output.textContent = '已提交，可以关闭页面。';
-  void pollCloud();
+  if (output.isConnected) {
+    output.textContent = '已提交，可以关闭页面。';
+    void pollCloud();
+  }
 }
 
 async function pollCloud() {
@@ -161,7 +271,7 @@ function card(recipe, destination = 'recipe') {
   const cover = recipe.coverUrl || (recipe.id === sampleId ? sampleImage : '');
   const art = cover ? `<img src="${esc(cover)}" alt="${esc(recipe.title)}" loading="lazy" decoding="async">` : icon('pot');
   const ingredients = recipe.ingredients.slice(0, 4).map(item => esc(item.name)).join(' · ');
-  return `<a class="card" href="#${destination}/${recipe.id}"><span class="card-art">${art}</span><span>
+  return `<a class="card" href="#${destination}/${esc(recipe.id)}"><span class="card-art">${art}</span><span>
     <h3>${esc(recipe.title)}</h3>
     <p>${ingredients || '打开查看做菜步骤'}</p>
     <small>${recipe.steps.length} 个步骤${recipe.id === sampleId ? ' · 原片已核对' : ''}</small>
@@ -210,11 +320,11 @@ function inboxItems() {
     const [label, color] = statuses[item.status];
     const actions = [];
     if (item.status === 'needs-video') {
-      actions.push(`<label class="button subtle file-label">${icon('plus')} 补传视频<input type="file" data-upload="${item.id}" accept="video/mp4,video/quicktime,.mp4,.mov" class="visually-hidden"></label>`);
-      actions.push(`<button class="button subtle" type="button" data-retry="${item.id}">重试</button>`);
-      actions.push(`<a href="#edit/inbox/${item.id}" class="button link">手动整理</a>`);
+      actions.push(`<label class="button subtle file-label">${icon('plus')} 补传视频<input type="file" data-upload="${esc(item.id)}" accept="video/mp4,video/quicktime,.mp4,.mov" class="visually-hidden"></label>`);
+      actions.push(`<button class="button subtle" type="button" data-retry="${esc(item.id)}">重试</button>`);
+      actions.push(`<a href="#edit/inbox/${esc(item.id)}" class="button link">手动整理</a>`);
     }
-    if (item.status === 'saved') actions.push(`<a href="#recipe/${item.recipeId}" class="button primary">看菜谱 ${icon('next')}</a>`);
+    if (item.status === 'saved') actions.push(`<a href="#recipe/${esc(item.recipeId)}" class="button primary">看菜谱 ${icon('next')}</a>`);
     return `<article class="box inbox-item"><header><h3>${esc(item.title)}</h3><span class="badge ${color}">${label}</span></header>
       <p>${item.author ? `${esc(item.author)} · ` : ''}${new Date(item.createdAt).toLocaleDateString('zh-CN')}</p>
       ${item.message ? `<p>${esc(item.message)}</p>` : ''}
@@ -238,8 +348,8 @@ function detail(recipe) {
     <header class="page-header"><div><div class="kicker">${recipe.id === sampleId ? '原片已核对' : '私人菜谱'}</div>
       <h1>${esc(recipe.title)}</h1>${recipe.summary ? `<p>${esc(recipe.summary)}</p>` : ''}</div></header>
     <div class="form-actions detail-cta">
-      <a href="#cook/${recipe.id}" class="button primary">${icon('play')} 开始跟做</a>
-      ${library.readOnly ? '' : `<a href="#edit/recipe/${recipe.id}" class="button subtle">${icon('edit')} 编辑</a>`}
+      <a href="#cook/${esc(recipe.id)}" class="button primary">${icon('play')} 开始跟做</a>
+      ${library.readOnly ? '' : `<a href="#edit/recipe/${esc(recipe.id)}" class="button subtle">${icon('edit')} 编辑</a>`}
       ${sourceLink(recipe.sourceUrl)}
     </div>
     ${cover ? `<figure class="recipe-photo"><img src="${esc(cover)}" alt="${esc(recipe.title)}成品" decoding="async"><figcaption>原视频画面</figcaption></figure>` : ''}
@@ -262,9 +372,9 @@ function ingredientRow(item = {}) {
 function stepRow(item = {}) {
   return `<div class="entry steps" data-kind="step">
     <textarea data-field="text" aria-label="步骤说明" placeholder="写下做法、火候或熟度" maxlength="2000">${esc(item.text)}</textarea>
-    <span class="step-fields"><input data-field="seconds" type="number" min="1" max="86400" inputmode="numeric" aria-label="计时秒数" placeholder="秒数" value="${item.seconds ?? ''}">
+    <span class="step-fields"><input data-field="seconds" type="number" min="1" max="86400" inputmode="numeric" aria-label="计时秒数" placeholder="秒数" value="${esc(item.seconds)}">
     ${item.timestamp != null ? `<small>原片 ${stamp(item.timestamp)}</small>` : ''}
-    <input data-field="timestamp" type="hidden" value="${item.timestamp ?? ''}"></span>
+    <input data-field="timestamp" type="hidden" value="${esc(item.timestamp)}"></span>
     <button type="button" data-remove class="button subtle" aria-label="移除此步骤">${icon('close')}</button></div>`;
 }
 function edit(mode, id) {
@@ -273,9 +383,9 @@ function edit(mode, id) {
   if ((mode === 'recipe' && !recipe) || (mode === 'inbox' && !item)) return missing();
   const value = recipe || item?.draft || { title: item?.title === '抖音视频' ? '' : item?.title };
   const back = recipe ? `#recipe/${id}` : item ? '#inbox' : '#recipes';
-  main.innerHTML = `<article class="edit"><a class="back" href="${back}">${icon('back')} 返回</a>
+  main.innerHTML = `<article class="edit"><a class="back" href="${esc(back)}">${icon('back')} 返回</a>
     <header class="page-header"><div><div class="kicker">我的厨房</div><h1>${recipe ? '编辑菜谱' : item ? '手动补充菜谱' : '写菜谱'}</h1></div>${sourceLink(item?.sourceUrl || recipe?.sourceUrl)}</header>
-    <form id="recipe-form" data-mode="${mode}" data-id="${id || ''}">
+    <form id="recipe-form" data-mode="${esc(mode)}" data-id="${esc(id)}">
       <section class="box fields">
         <label class="field">菜名<input name="title" required maxlength="100" value="${esc(value.title)}"></label>
         <label class="field">一句简介<input name="summary" maxlength="500" value="${esc(value.summary)}"></label>
@@ -311,19 +421,19 @@ function cook(id, stepIndex) {
   const count = recipe.steps.length;
   const index = Math.min(count - 1, Math.max(0, Number.parseInt(stepIndex, 10) || 0));
   const step = recipe.steps[index];
-  main.innerHTML = `<article class="cook"><a href="#recipe/${id}" class="back">${icon('back')} 看食材和全部步骤</a>
+  main.innerHTML = `<article class="cook"><a href="#recipe/${esc(id)}" class="back">${icon('back')} 看食材和全部步骤</a>
     <header class="page-header"><div><div class="kicker">下厨跟做</div><h1>${esc(recipe.title)}</h1></div>
     <span class="badge">${index + 1} / ${count}</span></header>
     <progress class="cook-progress" value="${index + 1}" max="${count}" aria-label="做菜进度"></progress>
     <section class="box"><h2>步骤 ${index + 1}</h2><p>${esc(step.text)}</p>
     ${step.timestamp != null ? `<small>原片约 ${stamp(step.timestamp)}</small>` : ''}
-    ${step.seconds ? `<div class="timer" data-timer="${id}/${index}" data-seconds="${step.seconds}">
+    ${step.seconds ? `<div class="timer" data-timer="${esc(id)}/${index}" data-seconds="${esc(step.seconds)}">
       ${icon('clock')}<strong>${stamp(step.seconds)}</strong><button type="button" class="button primary" data-start>开始计时</button>
       <button type="button" class="button subtle" data-reset hidden>重置</button></div>` : ''}</section>
-    <div class="cook-controls">${index ? `<a class="button subtle" href="#cook/${id}/${index - 1}">${icon('back')} 上一步</a>` :
+    <div class="cook-controls">${index ? `<a class="button subtle" href="#cook/${esc(id)}/${index - 1}">${icon('back')} 上一步</a>` :
       '<button class="button subtle" disabled>上一步</button>'}
-    ${index < count - 1 ? `<a class="button primary" href="#cook/${id}/${index + 1}">下一步 ${icon('next')}</a>` :
-      `<a class="button primary" href="#recipe/${id}">${icon('check')} 完成跟做</a>`}</div></article>`;
+    ${index < count - 1 ? `<a class="button primary" href="#cook/${esc(id)}/${index + 1}">下一步 ${icon('next')}</a>` :
+      `<a class="button primary" href="#recipe/${esc(id)}">${icon('check')} 完成跟做</a>`}</div></article>`;
   updateTimer();
 }
 
@@ -371,11 +481,13 @@ main.addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.target;
   const submit = form.querySelector('[type="submit"]');
+  if (!submit || submit.disabled) return;
   const data = new FormData(form);
   const sequence = routeSequence;
   submit.disabled = true;
   try {
-    if (form.id === 'cloud-form') await submitCloud(data);
+    if (form.id === 'cloud-login') await cloudSignIn(form, data);
+    else if (form.id === 'cloud-form') await submitCloud(data);
     else if (form.id === 'share-form') {
       const item = await api('/api/inbox', json('POST', { share: data.get('share') }));
       form.reset();
@@ -406,6 +518,13 @@ main.addEventListener('submit', async event => {
 main.addEventListener('click', async event => {
   const button = event.target.closest('button');
   if (!button) return;
+  if (button.id === 'cloud-logout') {
+    clearCloudAccount();
+    main.querySelector('#cloud-result').hidden = true;
+    main.querySelector('#cloud-status').textContent = '';
+    showCloudAccess('已退出登录。');
+  }
+  if (button.id === 'cloud-auth-retry') void refreshCloudAccess();
   if (button.hasAttribute('data-remove')) button.closest('.entry').remove();
   if (button.dataset.add) {
     const ingredient = button.dataset.add === 'ingredient';
@@ -461,6 +580,13 @@ async function poll() {
   try { await refresh(); } catch {}
   finally { refreshing = false; }
 }
+
+window.addEventListener('storage', event => {
+  if (event.storageArea !== localStorage || (event.key !== accountStorageKey && event.key !== null)) return;
+  try { sessionStorage.removeItem(accountStorageKey); } catch {}
+  setCloudAccount(event.newValue || '');
+  void refreshCloudAccess();
+});
 
 window.addEventListener('hashchange', () => {
   render();
