@@ -27,11 +27,8 @@ const sourceLink = (url, label = '查看抖音原片') => /^https?:\/\//i.test(u
 const sampleImage = new URL('./potato-shrimp.jpg', import.meta.url).href;
 const libraryUrl = document.querySelector('meta[name="recipe-library"]')?.content || '/api/library';
 const cloudUrl = document.querySelector('meta[name="recipe-cloud"]')?.content;
-const accountApiUrl = 'https://1521210941-74i3mlgmba.ap-beijing.tencentscf.com';
-const accountStorageKey = 'daily-macros-session';
+const accountStorageKey = 'zaotai-login-session';
 let cloudAccount = '';
-let cloudCredential;
-let cloudExchange;
 let cloudJobId = '';
 let cloudTimer;
 try {
@@ -92,12 +89,12 @@ function cloudForm() {
   main.innerHTML = `<header class="page-header"><h1>添加菜谱</h1><p>粘贴抖音链接，或从相册选择视频。</p></header>
     <p id="cloud-auth-status" role="status"></p>
     <form id="cloud-login" class="box fields" hidden>
-      <h2>一日三量登录</h2>
-      <label class="field">一日三量口令<input name="passphrase" type="password" autocomplete="current-password" maxlength="128" required></label>
+      <h2>灶台登录</h2>
+      <label class="field">灶台口令<input name="passphrase" type="password" autocomplete="current-password" maxlength="128" required></label>
       <button type="submit" class="button primary">登录</button>
     </form>
     <div id="cloud-account" class="form-actions" hidden>
-      <span>已登录一日三量</span>
+      <span>已登录灶台</span>
       <button id="cloud-logout" type="button" class="button subtle">退出登录</button>
     </div>
     <button id="cloud-auth-retry" type="button" class="button subtle" hidden>重试登录验证</button>
@@ -114,8 +111,6 @@ function cloudForm() {
 function setCloudAccount(account) {
   if (cloudAccount === account) return;
   cloudAccount = account;
-  cloudCredential = null;
-  cloudExchange = null;
   clearTimeout(cloudTimer);
 }
 
@@ -132,42 +127,18 @@ async function cloudSignIn(form, data) {
   const status = main.querySelector('#cloud-auth-status');
   status.textContent = '正在登录…';
   try {
-    const { session } = await api(new URL('/auth/login', accountApiUrl),
+    const { session } = await api(new URL('/v1/login', cloudUrl),
       json('POST', { passphrase: data.get('passphrase') }));
     if (typeof session !== 'string' || !session) throw new Error('登录服务响应异常，请稍后重试。');
-    if (cloudAccount !== accountBeforeLogin) return;
+    if (cloudAccount !== accountBeforeLogin || !form.isConnected) return;
     try { localStorage.setItem(accountStorageKey, session); } catch {
       try { sessionStorage.setItem(accountStorageKey, session); } catch {}
     }
     setCloudAccount(session);
     form.reset();
-    await refreshCloudAccess();
+    showCloudAccess('', true);
+    if (cloudJobId) void pollCloud();
   } catch (error) { status.textContent = error.message; }
-}
-
-async function recipeCredential() {
-  const account = cloudAccount;
-  if (!account) throw new Error('请用一日三量登录。');
-  if (cloudCredential?.expiresAt > Date.now() + 20000) return cloudCredential.session;
-  if (cloudExchange) return cloudExchange;
-  const exchange = api(new URL('/auth/zaotai', accountApiUrl), {
-    headers: { Authorization: 'Bearer ' + account }
-  }).then(credential => {
-    if (account !== cloudAccount) throw new Error('登录状态已变化，请重试。');
-    if (typeof credential.session !== 'string' || !credential.session || !Number.isFinite(credential.expiresAt)) {
-      throw new Error('登录服务响应异常，请稍后重试。');
-    }
-    cloudCredential = credential;
-    return credential.session;
-  }).catch(error => {
-    if (error.status === 401 && account === cloudAccount) {
-      clearCloudAccount();
-      if (main.querySelector('#cloud-form')) showCloudAccess('一日三量登录已过期，请重新登录。');
-    }
-    throw error;
-  }).finally(() => { if (cloudExchange === exchange) cloudExchange = null; });
-  cloudExchange = exchange;
-  return exchange;
 }
 
 function showCloudAccess(message = '', signedIn = false, canRetry = false) {
@@ -188,7 +159,7 @@ async function refreshCloudAccess() {
   }
   showCloudAccess('正在验证登录…');
   try {
-    await recipeCredential();
+    await cloudApi('/v1/session');
     if (!form.isConnected || account !== cloudAccount) return;
     showCloudAccess('', true);
     if (cloudJobId) void pollCloud();
@@ -199,11 +170,24 @@ async function refreshCloudAccess() {
 
 async function cloudApi(path, options = {}) {
   const account = cloudAccount;
-  const session = await recipeCredential();
-  const data = await api(new URL(path, cloudUrl), { ...options,
-    headers: { ...options.headers, Authorization: 'Bearer ' + session } });
-  if (account !== cloudAccount) throw new Error('登录状态已变化。');
-  return data;
+  if (!account) throw new Error('请先登录灶台。');
+  try {
+    const data = await api(new URL(path, cloudUrl), { ...options,
+      headers: { ...options.headers, Authorization: 'Bearer ' + account } });
+    if (account !== cloudAccount) throw new Error('登录状态已变化。');
+    return data;
+  } catch (error) {
+    if (error.status === 401 && account === cloudAccount) {
+      clearCloudAccount();
+      const form = main.querySelector('#cloud-form');
+      if (form) {
+        main.querySelector('#cloud-result').hidden = true;
+        main.querySelector('#cloud-status').textContent = '';
+        showCloudAccess('灶台登录已过期，请重新登录。');
+      }
+    }
+    throw error;
+  }
 }
 
 async function submitCloud(formData) {
