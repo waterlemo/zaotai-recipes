@@ -279,16 +279,31 @@ function category(recipe) {
   }
   return '其他';
 }
-function coverArt(recipe) {
-  return `<span class="dish-art">${icon('pot')}${recipe.coverUrl?`<img src="${esc(recipe.coverUrl)}" loading="lazy" alt="" decoding="async">`:''}</span>`;
+function coverArt(recipe, index=0, full=false) {
+  const original=recipe.coverUrl;
+  const src=(!full&&recipe.thumbUrl)||original;
+  const fallback=src!==original?` data-original="${esc(original)}"`:'';
+  const preview=/^data:image\/(?:webp|jpeg);base64,[\w+/=]+$/.test(recipe.preview||'')
+    ? `<svg class="tiny-cover" aria-hidden="true" viewBox="0 0 48 40" preserveAspectRatio="xMidYMid slice"><image width="48" height="40" href="${recipe.preview}"/></svg>`
+    : icon('pot');
+  const priority=index<4?'loading="eager" fetchpriority="high"':'loading="lazy" fetchpriority="low"';
+  return `<span class="dish-art">${preview}${src?`<img ${priority}${fallback} src="${esc(src)}" alt="" decoding="async">`:''}</span>`;
 }
-main.addEventListener('error',e=>{if(e.target.matches('.dish-art img')) e.target.hidden=true;},true);
+main.addEventListener('error',event=>{
+  const image=event.target;
+  if (!image.matches('.dish-art img')) return;
+  if (image.dataset.original) {
+    const original=image.dataset.original;
+    delete image.dataset.original;
+    image.src=original;
+  } else image.hidden=true;
+},true);
 function byline(recipe) {
   const name=recipe.author?.trim() || '';
   return `<span class="byline${name&&!name.startsWith('@')?' signed':''}" title="${esc(name)}">${esc(name || '未署名')}</span>`;
 }
-function card(recipe, destination='recipe') {
-  return `<a class="dish" href="#${destination}/${esc(recipe.id)}">${coverArt(recipe)}
+function card(recipe, destination='recipe', index=0) {
+  return `<a class="dish" href="#${destination}/${esc(recipe.id)}">${coverArt(recipe,index)}
     <strong>${esc(recipe.title)}</strong><span class="dish-info">${byline(recipe)}<span class="step-count">${recipe.steps.length} 步${destination==='cook'?icon('play'):''}</span></span></a>`;
 }
 function filterUI() {
@@ -318,7 +333,7 @@ function bindList(source, draw, state={query:'',type:'全部'}, empty='还没有
     }
     const count=main.querySelector('#recipe-count');
     if(count) count.textContent=`${hits.length} 道`;
-    const html=hits.length?hits.map(r=>draw(r)).join(''):`<div class="empty">${rows.length?'没找到匹配的菜。<br><button type="button" class="button subtle" data-clear>清除筛选</button>':empty}</div>`;
+    const html=hits.length?hits.map((r,index)=>draw(r,index)).join(''):`<div class="empty">${rows.length?'没找到匹配的菜。<br><button type="button" class="button subtle" data-clear>清除筛选</button>':empty}</div>`;
     if(list.innerHTML!==html) {
       const focused=list.contains(document.activeElement)?document.activeElement.getAttribute('href'):null;
       list.innerHTML=html;
@@ -338,7 +353,7 @@ function recipes(mode='recipes') {
     ${resultsUI()}
     ${library.readOnly || cooking?'':`<div class="form-actions"><a href="#edit/new" class="button link">${icon('plus')} 手动写菜谱</a></div>`}
   </section>`;
-  bindList(()=>library.recipes,r=>card(r,cooking?'cook':'recipe'),filters[mode],library.readOnly?'还没有可看的菜谱。':'还没有菜谱，先添加一道拿手菜吧。');
+  bindList(()=>library.recipes,(r,index)=>card(r,cooking?'cook':'recipe',index),filters[mode],library.readOnly?'还没有可看的菜谱。':'还没有菜谱，先添加一道拿手菜吧。');
 }
 
 function inboxItems() {
@@ -423,7 +438,7 @@ function detail(recipe) {
     <div class="recipe-layout">
       <div class="recipe-side">
         <header class="recipe-intro">
-          ${recipe.coverUrl?coverArt(recipe):''}
+          ${recipe.coverUrl?coverArt(recipe,0,true):''}
           <div><h1>${esc(recipe.title)}</h1>${byline(recipe)}
             <a href="#cook/${id}" class="button primary start-cook">${icon('play')} 开始跟做</a>
           </div>
@@ -635,8 +650,8 @@ function picker(snapshot=null) {
       button.querySelector('.pick-label').textContent=chosen?'已选':count?`${count} 人想吃`:guest?'想吃':'选入菜单';
     }
   }
-  function draw(r) {
-    return `<button type="button" class="dish pick" data-pick="${esc(r.id)}" aria-pressed="${ids.has(r.id)}">${coverArt(r)}<strong>${esc(r.title)}</strong>
+  function draw(r,index) {
+    return `<button type="button" class="dish pick" data-pick="${esc(r.id)}" aria-pressed="${ids.has(r.id)}">${coverArt(r,index)}<strong>${esc(r.title)}</strong>
       <span class="dish-info">${byline(r)}<span class="pick-label"></span>${icon('plus')}${icon('check')}</span></button>`;
   }
   bindList(()=>previous?rows.filter(r=>ids.has(r.id)):rows,draw,filters,'还没选菜。点下方「返回菜单」继续挑选。');
@@ -707,9 +722,9 @@ function kitchen(state) {
     main.querySelector('#party-count').textContent=state.people?`${state.people} 人已点`:'等待朋友点菜';
     const focus=document.activeElement?.getAttribute('data-cook');
     const orders=main.querySelector('#orders');
-    orders.innerHTML=state.ids.slice().sort((a,b)=>state.counts[b]-state.counts[a]).map(id=>{
+    orders.innerHTML=state.ids.slice().sort((a,b)=>state.counts[b]-state.counts[a]).map((id,index)=>{
       const r=findRecipe(id);
-      return `<a href="#cook/${id}" data-cook="${id}" class="order-row">${coverArt(r)}<span><strong>${esc(r.title)}</strong>${byline(r)}<small data-total>${state.counts[id]?`${state.counts[id]} 人想吃`:'还没人点'}</small></span><span>跟做 ${icon('next')}</span></a>`;
+      return `<a href="#cook/${id}" data-cook="${id}" class="order-row">${coverArt(r,index)}<span><strong>${esc(r.title)}</strong>${byline(r)}<small data-total>${state.counts[id]?`${state.counts[id]} 人想吃`:'还没人点'}</small></span><span>跟做 ${icon('next')}</span></a>`;
     }).join('');
     if(focus) orders.querySelector(`[data-cook="${focus}"]`)?.focus({preventScroll:true});
   }
@@ -774,18 +789,43 @@ function render() {
   else recipes();
 }
 
+// Only public Pages lists; do not cache private local data, inbox or table orders.
+const pageCache=cloudUrl && document.querySelector('meta[name="recipe-library"]')
+  ? 'zaotai-catalog-v1:'+location.pathname : '';
+function cachedCatalog() {
+  if (!pageCache) return null;
+  try {
+    const saved=JSON.parse(localStorage.getItem(pageCache));
+    if (saved && Date.now()-saved.at < 86400000 && Array.isArray(saved.recipes) && saved.recipes.length) {
+      return {readOnly:true,inbox:[],recipes:saved.recipes};
+    }
+  } catch {}
+  return null;
+}
 async function refresh() {
-  const sequence = ++refreshSequence;
-  const result = await api(libraryUrl, { cache: 'no-cache' });
-  if (result.readOnly && cloudUrl) {
-    const cloud = await api(new URL('./cloud/library.json', import.meta.url), { cache: 'no-cache' }).catch(() => null);
-    if (Array.isArray(cloud?.recipes)) {
-      const cloudIds = new Set(cloud.recipes.map(recipe => recipe.id));
-      result.recipes = [...cloud.recipes, ...result.recipes.filter(recipe => !cloudIds.has(recipe.id))];
+  const sequence=++refreshSequence;
+  const options={cache:'no-cache'};
+  const [result,cloud]=await Promise.all([
+    api(libraryUrl,options),
+    pageCache ? api(new URL('./cloud/library.json',import.meta.url), options).catch(()=>null) : null
+  ]);
+  if (sequence < lastAppliedRefresh) return;
+  lastAppliedRefresh=sequence;
+  if (result.readOnly && pageCache) {
+    const available=Array.isArray(cloud?.recipes);
+    const old=available?[]:cachedCatalog()?.recipes.filter(r=>r.coverUrl?.startsWith('./cloud/covers/'))||[];
+    const rows=available?cloud.recipes:old;
+    const cloudIds=new Set(rows.map(r=>r.id));
+    result.recipes=[...rows,...result.recipes.filter(r=>!cloudIds.has(r.id))];
+    if (available) {
+      try {
+        const recipes=result.recipes.filter(r=>r.id!==sampleId);
+        const data=JSON.stringify({at:Date.now(),recipes});
+        if(data.length<1000000) localStorage.setItem(pageCache,data);
+        else localStorage.removeItem(pageCache);
+      } catch {}
     }
   }
-  if (sequence < lastAppliedRefresh) return;
-  lastAppliedRefresh = sequence;
   result.recipes=result.recipes.filter(r=>r.id!==sampleId);
   library = result;
   if (!library.readOnly && getRoute()[0] === 'inbox' && !main.querySelector('[data-upload]:focus')) inboxItems();
@@ -919,7 +959,13 @@ window.addEventListener('hashchange', () => {
 document.addEventListener('visibilitychange', () => { updateTimer(); void poll(); });
 setInterval(updateTimer, 250);
 setInterval(poll, 2400);
-try {
+const [initialPage, initialId]=getRoute();
+const savedCatalog=(!initialPage || initialPage==='recipes' || (initialPage==='cook' && !initialId)) ? cachedCatalog() : null;
+if (savedCatalog) {
+  library=savedCatalog;
+  render();
+  void refresh().catch(()=>notify('暂时无法更新，正在显示上次的菜谱。'));
+} else try {
   await refresh();
   render();
 } catch (error) {
