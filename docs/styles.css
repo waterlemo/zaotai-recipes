@@ -21,7 +21,7 @@ button:disabled { cursor: default; opacity: .55; }
 a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 3px solid #718d62; outline-offset: 3px; }
 h1, h2, h3, p { margin: 0; }
 svg { width: 20px; height: 20px; flex: 0 0 auto; vertical-align: middle; }
-.site-header { border-bottom: 1px solid var(--line); background: #fbf9f3; }
+.site-header { border-bottom: 1px solid var(--line); background: #fbf9f3; padding-top: env(safe-area-inset-top, 0px); }
 .header-inner, .shell { width: min(1080px, calc(100% - 72px)); margin-inline: auto; }
 .header-inner { min-height: 76px; display: flex; align-items: center; justify-content: space-between; gap: 24px; }
 .brand { display: inline-flex; gap: 10px; align-items: center; flex-shrink: 0; }
